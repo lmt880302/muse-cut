@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS timeline (
     sort_order INTEGER
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS selections (
+    id TEXT PRIMARY KEY, media_id TEXT, start REAL, end REAL,
+    sort_order INTEGER
+);
 CREATE TABLE IF NOT EXISTS error_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, message TEXT
 );
@@ -53,6 +57,11 @@ class ProjectDB:
         self._conn = sqlite3.connect(self.path)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
+        # Backward-compatible migration: older projects lack confidence.
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(segments)")}
+        if "confidence" not in cols:
+            self._conn.execute(
+                "ALTER TABLE segments ADD COLUMN confidence REAL DEFAULT 0")
         self._conn.commit()
 
     # -- lifecycle ------------------------------------------------------
@@ -105,11 +114,12 @@ class ProjectDB:
             rows.append((d.get("id"), d.get("media_id", ""),
                          float(d.get("start") or 0), float(d.get("end") or 0),
                          d.get("kind", "scene"), d.get("decision", "REVIEW"),
-                         d.get("reason", ""), 1 if d.get("manual") else 0))
+                         d.get("reason", ""), 1 if d.get("manual") else 0,
+                         float(d.get("confidence") or 0)))
         with self._conn:
             self._conn.execute("DELETE FROM segments")
             self._conn.executemany(
-                "INSERT OR REPLACE INTO segments VALUES (?,?,?,?,?,?,?,?)", rows)
+                "INSERT OR REPLACE INTO segments VALUES (?,?,?,?,?,?,?,?,?)", rows)
 
     def load_segments(self) -> list[Segment]:
         cur = self._conn.execute("SELECT * FROM segments ORDER BY media_id, start")
@@ -119,6 +129,28 @@ class ProjectDB:
             d["manual"] = bool(d["manual"])
             out.append(Segment.from_dict(d))
         return out
+
+    # -- selections (quick-cut / manual picks) --------------------------
+    def save_selections(self, selection) -> None:
+        ranges = selection.ranges if hasattr(selection, "ranges") else selection
+        rows = []
+        for i, rng in enumerate(ranges or []):
+            d = _as_dict(rng)
+            rows.append((d.get("id"), d.get("media_id", ""),
+                         float(d.get("start") or 0), float(d.get("end") or 0),
+                         int(d.get("order", i) if d.get("order") is not None else i)))
+        with self._conn:
+            self._conn.execute("DELETE FROM selections")
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO selections VALUES (?,?,?,?,?)", rows)
+
+    def load_selections(self):
+        from .selection import SelectionRange, SelectionSet
+        cur = self._conn.execute(
+            'SELECT id, media_id, start, end, sort_order AS "order" '
+            "FROM selections ORDER BY sort_order")
+        return SelectionSet([SelectionRange.from_dict(dict(r))
+                             for r in cur.fetchall()])
 
     # -- cues -----------------------------------------------------------
     def save_cues(self, cues) -> None:

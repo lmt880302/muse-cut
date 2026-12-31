@@ -190,14 +190,18 @@ def classify_segments(duration: float, scenes, silences,
             continue
         if in_silence(a, b):
             kind, decision, reason = "silence", "REMOVE", "靜音區段建議移除"
+            confidence = 0.95 if b - a >= 2.0 else 0.8
         elif b - a < min_keep:
             kind, decision, reason = "scene", "REVIEW", "區段過短請確認是否保留"
+            confidence = 0.4
         else:
             kind, decision, reason = "scene", "KEEP", "內容完整建議保留"
+            confidence = 0.9 if b - a >= 3.0 else 0.7
         prev = segments[-1] if segments else None
         if prev and prev["decision"] == decision and prev["kind"] == kind \
                 and abs(prev["end"] - a) < 1e-6 and a not in scene_cuts:
             prev["end"] = round(b, 3)
+            prev["confidence"] = max(prev["confidence"], confidence)
             continue
         segments.append({
             "id": uuid.uuid4().hex,
@@ -208,6 +212,7 @@ def classify_segments(duration: float, scenes, silences,
             "decision": decision,
             "reason": reason,
             "manual": False,
+            "confidence": confidence,
         })
     return segments
 

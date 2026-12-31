@@ -1,6 +1,7 @@
 """Muse Cut 主視窗
 
-左 專案與媒體 中 預覽 右 AI 分析 字幕 設定 底 時間軸
+匯入素材後兩種模式 AI 自動粗剪 或 快速初剪挑選 3 至 3.5 秒片段
+左 專案與媒體 中 預覽 右 模式面板 字幕 設定 底 時間軸
 core 模組以防禦式匯入對接 SPEC API 任一核心功能失敗只顯示中文訊息不崩潰
 原始影片永不修改 所有寫入只發生在專案資料庫 縮圖快取與匯出目錄
 """
@@ -21,9 +22,10 @@ from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
-    QTabWidget, QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QPlainTextEdit, QProgressBar, QPushButton, QSlider, QSpinBox, QSplitter,
+    QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QToolBar,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 try:
@@ -32,6 +34,7 @@ try:
 except Exception:  # 缺少多媒體後端時仍可開啟介面
     QAudioOutput = QMediaPlayer = QVideoWidget = None
 
+from .selection_widget import SelectionWidget, compute_waveform_peaks, make_filmstrip
 from .theme import COLORS
 from .timeline_widget import TimelineWidget, format_clock, format_timecode
 from .workers import FunctionWorker
@@ -76,6 +79,7 @@ class _Segment:
     decision: str = "REVIEW"
     reason: str = ""
     manual: bool = False
+    confidence: float = 0.0
 
     def to_dict(self):
         return asdict(self)
@@ -125,6 +129,12 @@ class _ProjectSettings:
     scene_threshold: float = 27
     whisper_model: str = "small"
     export_dir: str = ""
+    edit_mode: str = "ai"
+    quick_min_len: float = 3.0
+    quick_max_len: float = 3.5
+    quick_strategy: str = "scene"
+    quick_max_per_video: int = 0
+    quick_spacing: float = 15.0
 
     def to_dict(self):
         return asdict(self)
@@ -161,6 +171,58 @@ try:
     from ..core import export as core_export
 except Exception:
     core_export = None
+try:
+    from ..core import autopilot as core_autopilot
+    from ..core import quickcut as core_quickcut
+    from ..core.selection import SelectionSet
+except Exception:
+    core_autopilot = core_quickcut = None
+
+    class SelectionSet:  # core 缺失時最小備援 只保介面不崩潰
+        def __init__(self, ranges=None):
+            self._ranges = list(ranges or [])
+
+        @property
+        def ranges(self):
+            return list(self._ranges)
+
+        def __len__(self):
+            return len(self._ranges)
+
+        def __iter__(self):
+            return iter(self.ranges)
+
+        def ranges_for(self, media_id):
+            return [r for r in self._ranges if r.media_id == media_id]
+
+        def total_duration(self, media_id=None):
+            return sum(r.end - r.start for r in self._ranges
+                       if media_id is None or r.media_id == media_id)
+
+        def add(self, *args, **kwargs):
+            return None
+
+        def remove(self, range_id):
+            return False
+
+        def move_up(self, range_id):
+            return False
+
+        def move_down(self, range_id):
+            return False
+
+        def clear(self, media_id=None):
+            self._ranges = []
+
+        def to_timeline_clips(self, start_order=0):
+            return []
+
+        def to_dict(self):
+            return {"ranges": []}
+
+        @classmethod
+        def from_dict(cls, data):
+            return cls()
 
 
 class _FallbackDB:
@@ -170,7 +232,7 @@ class _FallbackDB:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path)
-        for table in ("media", "segments", "cues", "timeline"):
+        for table in ("media", "segments", "cues", "timeline", "selections"):
             self.conn.execute(f"CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, data TEXT)")
         self.conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
         self.conn.execute(
@@ -197,6 +259,14 @@ class _FallbackDB:
     def load_cues(self): return self._load("cues", SubtitleCue)
     def save_timeline(self, items): self._save("timeline", items)
     def load_timeline(self): return self._load("timeline", TimelineClip)
+
+    def save_selections(self, selection):
+        ranges = selection.ranges if hasattr(selection, "ranges") else selection
+        self._save("selections", list(ranges or []))
+
+    def load_selections(self):
+        from ..core.selection import SelectionRange
+        return SelectionSet(self._load("selections", SelectionRange))
 
     def save_settings(self, settings):
         data = settings.to_dict() if hasattr(settings, "to_dict") else dict(settings)
@@ -305,6 +375,11 @@ class MainWindow(QMainWindow):
         self.media: list = []
         self.segments: list = []
         self.cues: list = []
+        self.edit_mode = "ai"  # ai|quick
+        self.selections = SelectionSet()
+        self._waveform_cache: dict = {}
+        self._strip_cache: dict = {}
+        self._strip_requested: set = set()
         self.settings = ProjectSettings()
         self.db = None
         self.db_path = str(db_path) if db_path else self._default_db_path()
@@ -326,7 +401,7 @@ class MainWindow(QMainWindow):
         current = self._media_by_id(self.current_media_id)
         if current is not None and not getattr(current, "missing", False):
             self._load_preview(current)
-        self._set_status("就緒 匯入影片開始")
+        self._set_status("就緒 匯入影片後選擇 AI 自動粗剪或快速初剪")
 
     # ================= 版面 =================
     def _default_db_path(self) -> str:
@@ -350,8 +425,44 @@ class MainWindow(QMainWindow):
         outer.addWidget(self._build_timeline_panel())
         outer.setSizes([640, 230])
         outer.setStretchFactor(0, 1)
-        self.setCentralWidget(outer)
+        central = QWidget()
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self._build_mode_bar())
+        central_layout.addWidget(outer, 1)
+        self.setCentralWidget(central)
         self._build_statusbar()
+
+    def _build_mode_bar(self) -> QWidget:
+        """匯入後醒目的模式切換 AI 自動粗剪 或 快速初剪"""
+        bar = QWidget()
+        bar.setObjectName("panel")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(10, 6, 10, 6)
+        label = QLabel("剪輯模式")
+        label.setObjectName("title")
+        layout.addWidget(label)
+        self.btn_mode_ai = QPushButton("AI 自動粗剪")
+        self.btn_mode_ai.setCheckable(True)
+        self.btn_mode_ai.setMinimumHeight(34)
+        self.btn_mode_ai.setMinimumWidth(150)
+        self.btn_mode_ai.setToolTip("分析全部素材場景與靜音 自動建立粗剪時間軸")
+        self.btn_mode_ai.clicked.connect(lambda: self.set_edit_mode("ai"))
+        self.btn_mode_quick = QPushButton("快速初剪")
+        self.btn_mode_quick.setCheckable(True)
+        self.btn_mode_quick.setMinimumHeight(34)
+        self.btn_mode_quick.setMinimumWidth(150)
+        self.btn_mode_quick.setToolTip(
+            "依拍攝時間從所有影片挑選 3 至 3.5 秒片段快速組成初剪")
+        self.btn_mode_quick.clicked.connect(lambda: self.set_edit_mode("quick"))
+        layout.addWidget(self.btn_mode_ai)
+        layout.addWidget(self.btn_mode_quick)
+        self.mode_hint = QLabel()
+        self.mode_hint.setObjectName("muted")
+        self.mode_hint.setWordWrap(True)
+        layout.addWidget(self.mode_hint, 1)
+        return bar
 
     def _build_menus(self):
         menu_file = self.menuBar().addMenu("檔案")
@@ -595,7 +706,11 @@ class MainWindow(QMainWindow):
             return area
 
         tabs = QTabWidget()
-        tabs.addTab(scrollable(self._build_analysis_tab()), "AI 分析")
+        self.right_tabs = tabs
+        self.mode_stack = QStackedWidget()
+        self.mode_stack.addWidget(scrollable(self._build_analysis_tab()))
+        self.mode_stack.addWidget(scrollable(self._build_quick_tab()))
+        tabs.addTab(self.mode_stack, "AI 自動粗剪")
         tabs.addTab(scrollable(self._build_subtitle_tab()), "字幕")
         tabs.addTab(scrollable(self._build_settings_tab()), "設定")
         tabs.setMinimumWidth(360)
@@ -637,8 +752,26 @@ class MainWindow(QMainWindow):
             spin.valueChanged.connect(self._sync_settings_from_ui)
         layout.addWidget(group)
 
+        self.btn_autopilot = QPushButton("AI 自動粗剪全部素材")
+        self.btn_autopilot.setObjectName("primary")
+        self.btn_autopilot.setMinimumHeight(36)
+        self.btn_autopilot.clicked.connect(self.run_autopilot)
+        layout.addWidget(self.btn_autopilot)
+        self.include_review_check = QCheckBox("待確認片段也加入時間軸")
+        self.include_review_check.setChecked(True)
+        layout.addWidget(self.include_review_check)
+        self.ai_summary_label = QLabel("尚未執行 AI 自動粗剪")
+        self.ai_summary_label.setObjectName("muted")
+        self.ai_summary_label.setWordWrap(True)
+        layout.addWidget(self.ai_summary_label)
+        layout.addWidget(QLabel("待確認清單 點選跳到該片段"))
+        self.review_list = QListWidget()
+        self.review_list.setMaximumHeight(110)
+        self.review_list.itemClicked.connect(self._on_review_clicked)
+        layout.addWidget(self.review_list)
+
         row = QHBoxLayout()
-        self.btn_analyze = QPushButton("執行分析")
+        self.btn_analyze = QPushButton("分析勾選素材")
         self.btn_analyze.setObjectName("primary")
         self.btn_analyze.clicked.connect(self.run_analysis)
         self.btn_analyze_cancel = QPushButton("取消")
@@ -647,18 +780,19 @@ class MainWindow(QMainWindow):
         row.addWidget(self.btn_analyze, 1)
         row.addWidget(self.btn_analyze_cancel)
         layout.addLayout(row)
-        hint = QLabel("分析勾選的影片 未勾選時分析目前影片 手動調整過的片段不會被覆蓋")
+        hint = QLabel("一鍵分析全部素材並自動建立時間軸 或只分析勾選影片 手動調整過的片段不會被覆蓋")
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
-        self.segment_table = QTableWidget(0, 5)
-        self.segment_table.setHorizontalHeaderLabels(["決策", "類型", "範圍", "原因", "手動"])
+        self.segment_table = QTableWidget(0, 6)
+        self.segment_table.setHorizontalHeaderLabels(
+            ["決策", "類型", "範圍", "原因", "信心", "手動"])
         self.segment_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.segment_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         seg_header = self.segment_table.horizontalHeader()
         seg_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        for col in (0, 1, 2, 4):
+        for col in (0, 1, 2, 4, 5):
             seg_header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.segment_table.setMinimumHeight(160)
         self.segment_table.itemSelectionChanged.connect(self._on_segment_selected)
@@ -702,6 +836,105 @@ class MainWindow(QMainWindow):
         btn_build.setObjectName("primary")
         btn_build.clicked.connect(self._build_timeline_from_segments)
         layout.addWidget(btn_build)
+        return page
+
+    def _build_quick_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(8, 8, 8, 8)
+
+        intro = QLabel("依拍攝時間順序 從所有影片挑選短片段組成初剪 "
+                       "長影片會挑好幾段 短影片整段使用")
+        intro.setObjectName("muted")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        group = QGroupBox("快速初剪設定")
+        form = QFormLayout(group)
+        self.quick_min_spin = QDoubleSpinBox()
+        self.quick_min_spin.setRange(0.5, 30)
+        self.quick_min_spin.setDecimals(1)
+        self.quick_min_spin.setSingleStep(0.5)
+        self.quick_min_spin.setSuffix(" 秒")
+        self.quick_min_spin.setValue(3.0)
+        form.addRow("片段最短", self.quick_min_spin)
+        self.quick_max_spin = QDoubleSpinBox()
+        self.quick_max_spin.setRange(0.5, 30)
+        self.quick_max_spin.setDecimals(1)
+        self.quick_max_spin.setSingleStep(0.5)
+        self.quick_max_spin.setSuffix(" 秒")
+        self.quick_max_spin.setValue(3.5)
+        form.addRow("片段最長", self.quick_max_spin)
+        self.quick_strategy_combo = QComboBox()
+        self.quick_strategy_combo.addItem("場景優先", "scene")
+        self.quick_strategy_combo.addItem("均勻分布", "even")
+        self.quick_strategy_combo.setToolTip(
+            "場景優先需先執行 AI 分析取得場景 無場景資料時自動均勻分布")
+        form.addRow("挑選方式", self.quick_strategy_combo)
+        self.quick_spacing_spin = QDoubleSpinBox()
+        self.quick_spacing_spin.setRange(4, 600)
+        self.quick_spacing_spin.setDecimals(0)
+        self.quick_spacing_spin.setSuffix(" 秒")
+        self.quick_spacing_spin.setValue(15)
+        self.quick_spacing_spin.setToolTip("長影片約每隔這麼多秒挑一段")
+        form.addRow("長影片間隔", self.quick_spacing_spin)
+        self.quick_max_spin_count = QSpinBox()
+        self.quick_max_spin_count.setRange(0, 100)
+        self.quick_max_spin_count.setValue(0)
+        self.quick_max_spin_count.setSpecialValueText("不限")
+        form.addRow("每支影片最多段數", self.quick_max_spin_count)
+        for widget in (self.quick_min_spin, self.quick_max_spin,
+                       self.quick_spacing_spin, self.quick_max_spin_count):
+            widget.valueChanged.connect(self._sync_settings_from_ui)
+        self.quick_strategy_combo.currentIndexChanged.connect(
+            self._sync_settings_from_ui)
+        layout.addWidget(group)
+
+        self.btn_quick_cut = QPushButton("快速初剪")
+        self.btn_quick_cut.setObjectName("primary")
+        self.btn_quick_cut.setMinimumHeight(36)
+        self.btn_quick_cut.clicked.connect(self.generate_quick_cut)
+        layout.addWidget(self.btn_quick_cut)
+        self.quick_summary_label = QLabel("尚未產生快速初剪")
+        self.quick_summary_label.setObjectName("muted")
+        self.quick_summary_label.setWordWrap(True)
+        layout.addWidget(self.quick_summary_label)
+
+        layout.addWidget(QLabel("已挑選片段 點選預覽"))
+        self.quick_list = QListWidget()
+        self.quick_list.setMinimumHeight(130)
+        self.quick_list.itemClicked.connect(self._on_quick_item_clicked)
+        self.quick_list.itemDoubleClicked.connect(
+            lambda *_: self.preview_selected_range())
+        layout.addWidget(self.quick_list, 1)
+
+        row = QHBoxLayout()
+        btn_preview = QPushButton("預覽片段")
+        btn_preview.clicked.connect(self.preview_selected_range)
+        btn_up = QPushButton("上移")
+        btn_up.clicked.connect(lambda: self.move_selected_range(-1))
+        btn_down = QPushButton("下移")
+        btn_down.clicked.connect(lambda: self.move_selected_range(1))
+        btn_delete = QPushButton("刪除片段")
+        btn_delete.clicked.connect(self.delete_selected_range)
+        for btn in (btn_preview, btn_up, btn_down, btn_delete):
+            row.addWidget(btn)
+        layout.addLayout(row)
+        self.btn_apply_selections = QPushButton("加入時間軸")
+        self.btn_apply_selections.setObjectName("primary")
+        self.btn_apply_selections.clicked.connect(
+            self.apply_selections_to_timeline)
+        layout.addWidget(self.btn_apply_selections)
+
+        layout.addWidget(QLabel("目前影片挑選尺規 拖曳新增 I O 鍵設入出點"))
+        self.selection_widget = SelectionWidget()
+        self.selection_widget.range_added.connect(self._on_selection_range_added)
+        self.selection_widget.range_selected.connect(
+            self._on_selection_range_selected)
+        self.selection_widget.range_deleted.connect(
+            self._on_selection_range_deleted)
+        self.selection_widget.seek_requested.connect(self._on_selection_seek)
+        layout.addWidget(self.selection_widget)
         return page
 
     def _build_subtitle_tab(self) -> QWidget:
@@ -882,12 +1115,18 @@ class MainWindow(QMainWindow):
             self.segments = list(self.db.load_segments() or [])
             self.cues = list(self.db.load_cues() or [])
             clips = list(self.db.load_timeline() or [])
+            if hasattr(self.db, "load_selections"):
+                loaded = self.db.load_selections()
+                self.selections = loaded if loaded is not None else SelectionSet()
             settings = self.db.load_settings()
             if settings is not None:
                 self.settings = settings if not isinstance(settings, dict) \
                     else ProjectSettings.from_dict(settings)
             for item in self.media:
                 item.missing = not Path(item.path).exists()
+            self.edit_mode = getattr(self.settings, "edit_mode", "ai") or "ai"
+            if self.edit_mode not in ("ai", "quick"):
+                self.edit_mode = "ai"
             self.timeline.set_clips(clips)
             if self.media:
                 self.current_media_id = self.media[0].id
@@ -903,6 +1142,8 @@ class MainWindow(QMainWindow):
             self.db.save_segments(self.segments)
             self.db.save_cues(self.cues)
             self.db.save_timeline(self.timeline.clips())
+            if hasattr(self.db, "save_selections"):
+                self.db.save_selections(self.selections)
             self.db.save_settings(self.settings)
             self._set_status("專案已儲存")
             if show_message:
@@ -930,6 +1171,8 @@ class MainWindow(QMainWindow):
                 return
         self.media, self.segments, self.cues = [], [], []
         self.settings = ProjectSettings()
+        self.selections = SelectionSet()
+        self.edit_mode = "ai"
         self._checked_ids.clear()
         self.current_media_id = None
         if self._open_db(path):
@@ -946,6 +1189,7 @@ class MainWindow(QMainWindow):
             return
         if self._open_db(path):
             self.media, self.segments, self.cues = [], [], []
+            self.selections = SelectionSet()
             self._checked_ids.clear()
             self._load_project()
             self._apply_settings_to_ui()
@@ -1005,6 +1249,16 @@ class MainWindow(QMainWindow):
             self.settings.silence_buffer = self.silence_buffer_spin.value()
             self.settings.whisper_model = self.model_combo.currentText()
             self.settings.export_dir = self.export_dir_edit.text().strip()
+            self.settings.edit_mode = self.edit_mode
+            if hasattr(self, "quick_min_spin"):
+                self.settings.quick_min_len = self.quick_min_spin.value()
+                self.settings.quick_max_len = max(
+                    self.quick_min_spin.value(), self.quick_max_spin.value())
+                self.settings.quick_strategy = \
+                    self.quick_strategy_combo.currentData() or "scene"
+                self.settings.quick_spacing = self.quick_spacing_spin.value()
+                self.settings.quick_max_per_video = \
+                    self.quick_max_spin_count.value()
         except Exception:
             pass
 
@@ -1018,6 +1272,17 @@ class MainWindow(QMainWindow):
         self.model_combo.setCurrentText(model)
         self.settings_model_combo.setCurrentText(model)
         self.export_dir_edit.setText(str(getattr(s, "export_dir", "") or ""))
+        if hasattr(self, "quick_min_spin"):
+            self.quick_min_spin.setValue(float(getattr(s, "quick_min_len", 3.0) or 3.0))
+            self.quick_max_spin.setValue(float(getattr(s, "quick_max_len", 3.5) or 3.5))
+            strategy = getattr(s, "quick_strategy", "scene") or "scene"
+            index = self.quick_strategy_combo.findData(strategy)
+            self.quick_strategy_combo.setCurrentIndex(max(0, index))
+            self.quick_spacing_spin.setValue(
+                float(getattr(s, "quick_spacing", 15) or 15))
+            self.quick_max_spin_count.setValue(
+                int(getattr(s, "quick_max_per_video", 0) or 0))
+        self._sync_mode_ui()
 
     def _on_settings_model_changed(self, text):
         if self.model_combo.currentText() != text:
@@ -1100,8 +1365,11 @@ class MainWindow(QMainWindow):
                 self.current_media_id = items[0].id
                 self._load_preview(items[0])
             self._refresh_media_tree()
+            self._refresh_selection_widget()
             self._autosave()
-            self._set_status(f"已匯入 {len(items or [])} 個影片")
+            self._set_status(
+                f"已匯入 {len(items or [])} 個影片 "
+                "請選擇 AI 自動粗剪或快速初剪")
             self._request_thumbnails(items or [])
 
         self._run_worker(work, done, "匯入媒體")
@@ -1284,6 +1552,7 @@ class MainWindow(QMainWindow):
             self._load_preview(self._media_by_id(media_id))
             self._refresh_segments()
             self._refresh_cues()
+            self._refresh_selection_widget()
 
     def _media_context_menu(self, pos):
         item = self.media_tree.itemAt(pos)
@@ -1324,6 +1593,8 @@ class MainWindow(QMainWindow):
         self.media = [m for m in self.media if m.id not in ids]
         self.segments = [s for s in self.segments if s.media_id not in ids]
         self.cues = [c for c in self.cues if c.media_id not in ids]
+        for media_id in ids:
+            self.selections.clear(media_id)
         self.timeline.set_clips(
             [c for c in self.timeline.clips() if c.media_id not in ids], keep_history=True)
         self._checked_ids.clear()
@@ -1380,6 +1651,8 @@ class MainWindow(QMainWindow):
         if not self.seek_slider.isSliderDown():
             self.seek_slider.setValue(int(ms))
         self._update_timecode_labels(ms / 1000.0)
+        if hasattr(self, "selection_widget"):
+            self.selection_widget.set_playhead(ms / 1000.0)
 
     def _on_player_duration(self, ms):
         self.seek_slider.setRange(0, max(0, int(ms)))
@@ -1501,6 +1774,7 @@ class MainWindow(QMainWindow):
                 kept.append(segment)
             self.segments = sorted(kept, key=lambda s: (s.media_id, s.start))
             self._refresh_segments()
+            self._refresh_ai_summary()
             self._autosave()
             self._set_status(f"分析完成 共 {len(produced or [])} 個片段")
 
@@ -1516,6 +1790,7 @@ class MainWindow(QMainWindow):
             data.setdefault("decision", "REVIEW")
             data.setdefault("reason", "")
             data.setdefault("manual", False)
+            data.setdefault("confidence", 0.0)
             try:
                 return Segment.from_dict(data)
             except Exception:
@@ -1554,10 +1829,16 @@ class MainWindow(QMainWindow):
             if media is not None and seg.media_id != self.current_media_id:
                 reason = f"{media.filename} {reason}".strip()
             self.segment_table.setItem(row, 3, QTableWidgetItem(reason))
+            confidence = float(getattr(seg, "confidence", 0) or 0)
+            conf_item = QTableWidgetItem(
+                f"{confidence:.0%}" if confidence else "-")
+            if seg.decision == "REVIEW":
+                conf_item.setForeground(QColor(COLORS["review"]))
+            self.segment_table.setItem(row, 4, conf_item)
             badge = QTableWidgetItem("手動保護" if getattr(seg, "manual", False) else "")
             if getattr(seg, "manual", False):
                 badge.setForeground(QColor(COLORS["review"]))
-            self.segment_table.setItem(row, 4, badge)
+            self.segment_table.setItem(row, 5, badge)
 
     def _selected_segment(self):
         row = self.segment_table.currentRow()
@@ -1581,6 +1862,7 @@ class MainWindow(QMainWindow):
         seg.decision = decision
         seg.manual = True
         self._refresh_segments()
+        self._refresh_ai_summary()
         self._autosave()
 
     def _accept_reject_segment(self, accept):
@@ -1593,6 +1875,7 @@ class MainWindow(QMainWindow):
                             "REVIEW": "KEEP"}.get(seg.decision, "KEEP")
         seg.manual = True
         self._refresh_segments()
+        self._refresh_ai_summary()
         self._autosave()
         self._set_status("已接受建議並設為手動保護" if accept else "已拒絕建議並設為手動保護")
 
@@ -1635,6 +1918,384 @@ class MainWindow(QMainWindow):
         self.timeline.set_clips(clips)
         self._on_timeline_changed()
         self._set_status(f"已依保留片段建立時間軸 共 {len(clips)} 個片段")
+
+    # ================= 兩種模式 =================
+    def set_edit_mode(self, mode, save=True):
+        """切換 AI 自動粗剪 / 快速初剪 兩模式共用媒體 預覽 時間軸 匯出"""
+        self.edit_mode = mode if mode in ("ai", "quick") else "ai"
+        self._sync_mode_ui()
+        if self.edit_mode == "quick":
+            self._refresh_quick_list()
+            self._refresh_selection_widget()
+        else:
+            self._refresh_ai_summary()
+        if save:
+            self._sync_settings_from_ui()
+            self._autosave()
+            self._set_status("已切換到 AI 自動粗剪" if self.edit_mode == "ai"
+                             else "已切換到快速初剪")
+
+    def _sync_mode_ui(self):
+        if not hasattr(self, "btn_mode_ai"):
+            return
+        quick = self.edit_mode == "quick"
+        self.btn_mode_ai.setChecked(not quick)
+        self.btn_mode_quick.setChecked(quick)
+        if hasattr(self, "mode_stack"):
+            self.mode_stack.setCurrentIndex(1 if quick else 0)
+        if hasattr(self, "right_tabs"):
+            self.right_tabs.setTabText(0, "快速初剪" if quick else "AI 自動粗剪")
+        self.mode_hint.setText(
+            "依拍攝時間從所有影片挑選 3 至 3.5 秒片段 一鍵組成初剪"
+            if quick else
+            "一鍵分析全部素材場景與靜音 自動建立粗剪時間軸")
+
+    # ================= AI 自動粗剪 =================
+    def run_autopilot(self):
+        """一鍵 AI 粗剪全部素材 進度與取消走既有 worker"""
+        if core_autopilot is None:
+            self.run_analysis()
+            return
+        targets = [m for m in self._sorted_media()
+                   if not getattr(m, "missing", False)]
+        if not targets:
+            self._show_error("請先匯入影片再執行 AI 自動粗剪")
+            return
+        self._sync_settings_from_ui()
+        settings = ProjectSettings.from_dict(self.settings.to_dict()) \
+            if hasattr(self.settings, "to_dict") else self.settings
+        existing = list(self.segments)
+        include_review = self.include_review_check.isChecked()
+        self.btn_autopilot.setEnabled(False)
+
+        def work(progress_callback=None, cancel_event=None):
+            return core_autopilot.run_autopilot(
+                targets, settings, existing_segments=existing,
+                include_review=include_review,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event)
+
+        def done(result):
+            target_ids = {m.id for m in targets}
+            others = [s for s in self.segments if s.media_id not in target_ids]
+            self.segments = others + list(result.segments)
+            clips = [TimelineClip(id=_uid(), media_id=c.media_id,
+                                  source_in=float(c.source_in),
+                                  source_out=float(c.source_out), order=i)
+                     for i, c in enumerate(result.clips)]
+            if clips:
+                self.timeline.set_clips(clips)
+                self._on_timeline_changed()
+            self._refresh_segments()
+            self._refresh_ai_summary(result.summary)
+            self._autosave()
+            summary = result.summary
+            message = (f"AI 自動粗剪完成 保留 {summary.get('keep', 0)} "
+                       f"移除 {summary.get('remove', 0)} "
+                       f"待確認 {summary.get('review', 0)} "
+                       f"時間軸 {format_clock(summary.get('timeline_duration', 0))}")
+            if result.errors:
+                message += f" {len(result.errors)} 支影片分析失敗已標記待確認"
+            self._set_status(message)
+
+        worker = self._run_worker(work, done, "AI 自動粗剪", cancellable=True)
+        worker.signals.finished.connect(
+            lambda: self.btn_autopilot.setEnabled(True))
+
+    def _refresh_ai_summary(self, summary=None):
+        if not hasattr(self, "ai_summary_label"):
+            return
+        if summary is None:
+            if core_autopilot is not None and self.segments:
+                summary = core_autopilot.summarize_segments(self.segments)
+                summary["timeline_duration"] = self.timeline.total_duration() \
+                    if hasattr(self, "timeline") else 0
+            else:
+                self.ai_summary_label.setText("尚未執行 AI 自動粗剪")
+                self._refresh_review_list()
+                return
+        self.ai_summary_label.setText(
+            f"保留 {summary.get('keep', 0)} 段 "
+            f"{format_clock(summary.get('keep_duration', 0))} · "
+            f"移除 {summary.get('remove', 0)} 段 "
+            f"{format_clock(summary.get('remove_duration', 0))} · "
+            f"待確認 {summary.get('review', 0)} 段 "
+            f"{format_clock(summary.get('review_duration', 0))} · "
+            f"時間軸總長 {format_clock(summary.get('timeline_duration', 0))}")
+        self._refresh_review_list()
+
+    def _refresh_review_list(self):
+        if not hasattr(self, "review_list"):
+            return
+        order_of = {m.id: i for i, m in enumerate(self._sorted_media())} \
+            if hasattr(self, "sort_combo") else {}
+        reviews = [s for s in self.segments if s.decision == "REVIEW"]
+        reviews.sort(key=lambda s: (order_of.get(s.media_id, 9999), s.start))
+        self.review_list.clear()
+        for seg in reviews:
+            media = self._media_by_id(seg.media_id)
+            name = media.filename if media else seg.media_id[:8]
+            confidence = float(getattr(seg, "confidence", 0) or 0)
+            item = QListWidgetItem(
+                f"{name} {format_clock(seg.start)}-{format_clock(seg.end)} "
+                f"{seg.reason or ''}"
+                + (f" 信心 {confidence:.0%}" if confidence else ""))
+            item.setData(Qt.ItemDataRole.UserRole, seg.id)
+            self.review_list.addItem(item)
+
+    def _on_review_clicked(self, item):
+        seg_id = item.data(Qt.ItemDataRole.UserRole)
+        seg = next((s for s in self.segments if s.id == seg_id), None)
+        if seg is None:
+            return
+        media = self._media_by_id(seg.media_id)
+        if media is not None and media.id != self.current_media_id:
+            self.current_media_id = media.id
+            self._load_preview(media)
+            self._refresh_segments()
+            self._refresh_selection_widget()
+        for row in range(self.segment_table.rowCount()):
+            cell = self.segment_table.item(row, 0)
+            if cell and cell.data(Qt.ItemDataRole.UserRole) == seg.id:
+                self.segment_table.selectRow(row)
+                break
+        self._play_range(media, seg.start, seg.end)
+
+    # ================= 快速初剪 =================
+    def generate_quick_cut(self):
+        """依拍攝時間從所有影片挑短片段 重新產生會取代目前挑選與時間軸"""
+        if core_quickcut is None:
+            self._show_error("快速初剪模組尚未就緒")
+            return
+        targets = [m for m in self.media if not getattr(m, "missing", False)]
+        if not targets:
+            self._show_error("請先匯入影片再執行快速初剪")
+            return
+        self._sync_settings_from_ui()
+        settings = core_quickcut.QuickCutSettings.from_project_settings(
+            self.settings)
+        scenes_by_media: dict = {}
+        for seg in self.segments:
+            if seg.kind == "scene":
+                scenes_by_media.setdefault(seg.media_id, []).append(
+                    (float(seg.start), float(seg.end)))
+        self.selections = core_quickcut.quick_cut(
+            targets, settings, scenes_by_media=scenes_by_media)
+        self.apply_selections_to_timeline()
+        self._refresh_quick_list()
+        self._refresh_selection_widget()
+        self._autosave()
+        summary = core_quickcut.summarize(self.selections)
+        note = ""
+        if settings.strategy == "scene" and not scenes_by_media:
+            note = " 無場景資料已用均勻分布 先跑 AI 分析可啟用場景優先"
+        self._set_status(
+            f"快速初剪完成 {summary['videos']} 支影片挑出 "
+            f"{summary['clips']} 段 總長 "
+            f"{format_clock(summary['total_duration'])}{note}")
+
+    def apply_selections_to_timeline(self):
+        clips = [TimelineClip(id=_uid(), media_id=c.media_id,
+                              source_in=float(c.source_in),
+                              source_out=float(c.source_out), order=i)
+                 for i, c in enumerate(self.selections.to_timeline_clips())]
+        self.timeline.set_clips(clips)
+        self._on_timeline_changed()
+        if clips:
+            self._set_status(f"已把 {len(clips)} 段挑選片段加入時間軸")
+
+    def _refresh_quick_list(self):
+        if not hasattr(self, "quick_list"):
+            return
+        current = self._selected_range_id()
+        self.quick_list.clear()
+        for i, rng in enumerate(self.selections):
+            media = self._media_by_id(rng.media_id)
+            name = media.filename if media else rng.media_id[:8]
+            item = QListWidgetItem(
+                f"{i + 1}. {name} {format_clock(rng.start)}-"
+                f"{format_clock(rng.end)} 長度 {rng.duration:.1f} 秒")
+            item.setData(Qt.ItemDataRole.UserRole, rng.id)
+            self.quick_list.addItem(item)
+            if rng.id == current:
+                self.quick_list.setCurrentItem(item)
+        if hasattr(self, "quick_summary_label"):
+            if len(self.selections):
+                videos = len({r.media_id for r in self.selections})
+                self.quick_summary_label.setText(
+                    f"{videos} 支影片共 {len(self.selections)} 段 "
+                    f"總長 {format_clock(self.selections.total_duration())} "
+                    "可在下方時間軸修剪排序")
+            else:
+                self.quick_summary_label.setText("尚未產生快速初剪")
+
+    def _selected_range_id(self):
+        if not hasattr(self, "quick_list"):
+            return None
+        item = self.quick_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def _selected_range(self):
+        range_id = self._selected_range_id()
+        if range_id and hasattr(self.selections, "get"):
+            return self.selections.get(range_id)
+        return None
+
+    def _select_range_in_list(self, range_id):
+        for row in range(self.quick_list.count()):
+            item = self.quick_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == range_id:
+                self.quick_list.setCurrentRow(row)
+                return
+
+    def _on_quick_item_clicked(self, item):
+        rng = self._selected_range()
+        if rng is None:
+            return
+        media = self._media_by_id(rng.media_id)
+        if media is not None and media.id != self.current_media_id:
+            self.current_media_id = media.id
+            self._load_preview(media)
+            self._refresh_segments()
+        self._refresh_selection_widget()
+        if hasattr(self, "selection_widget"):
+            self.selection_widget.select_range(rng.id)
+            self.selection_widget.set_playhead(rng.start)
+        if self.player is not None:
+            self.player.setPosition(int(rng.start * 1000))
+
+    def preview_selected_range(self):
+        rng = self._selected_range()
+        if rng is None:
+            self._set_status("請先選擇片段")
+            return
+        self._play_range(self._media_by_id(rng.media_id), rng.start, rng.end)
+
+    def delete_selected_range(self):
+        rng = self._selected_range()
+        if rng is None:
+            self._set_status("請先選擇片段")
+            return
+        self.selections.remove(rng.id)
+        self._refresh_quick_list()
+        self._refresh_selection_widget()
+        self._autosave()
+        self._set_status("已刪除片段 按加入時間軸套用到時間軸")
+
+    def move_selected_range(self, delta):
+        rng = self._selected_range()
+        if rng is None:
+            self._set_status("請先選擇片段")
+            return
+        moved = self.selections.move_up(rng.id) if delta < 0 \
+            else self.selections.move_down(rng.id)
+        if moved:
+            self._refresh_quick_list()
+            self._select_range_in_list(rng.id)
+            self._autosave()
+
+    # ---------- 挑選尺規 手動加選 ----------
+    def _refresh_selection_widget(self):
+        if not hasattr(self, "selection_widget"):
+            return
+        media = self._media_by_id(self.current_media_id)
+        if media is None:
+            self.selection_widget.set_media(None, 0)
+            self.selection_widget.set_ranges([])
+            return
+        self.selection_widget.set_media(media.id, float(media.duration or 0))
+        self.selection_widget.set_ranges(self.selections.ranges_for(media.id))
+        peaks = self._waveform_cache.get(media.id)
+        if peaks:
+            self.selection_widget.set_waveform(peaks)
+        strip = self._strip_cache.get(media.id)
+        if strip:
+            self.selection_widget.set_filmstrip(strip)
+        if self.edit_mode == "quick" and not getattr(media, "missing", False):
+            self._request_waveform_strip(media)
+
+    def _request_waveform_strip(self, media):
+        if media.id in self._strip_requested:
+            return
+        self._strip_requested.add(media.id)
+        cache = self._thumb_cache_dir()
+        digest = hashlib.md5(media.path.encode("utf-8", "ignore")).hexdigest()[:16]
+        strip_path = str(cache / f"strip_{digest}.jpg")
+
+        def work(progress_callback=None, cancel_event=None):
+            peaks = compute_waveform_peaks(media.path)
+            strip = strip_path if Path(strip_path).exists() else \
+                make_filmstrip(media.path, strip_path, float(media.duration or 0))
+            return peaks, strip
+
+        def done(result):
+            peaks, strip = result or ([], None)
+            if peaks:
+                self._waveform_cache[media.id] = peaks
+            if strip:
+                self._strip_cache[media.id] = strip
+            if self.current_media_id == media.id:
+                self._refresh_selection_widget()
+
+        self._run_worker(work, done, "產生波形", quiet=True)
+
+    def _on_selection_range_added(self, start, end):
+        media = self._media_by_id(self.current_media_id)
+        if media is None:
+            return
+        rng = self.selections.add(media.id, start, end,
+                                  duration=float(media.duration or 0) or None)
+        if rng is None:
+            self._set_status("片段太短未加入")
+            return
+        self._refresh_quick_list()
+        self._select_range_in_list(rng.id)
+        self._refresh_selection_widget()
+        self.selection_widget.select_range(rng.id)
+        self._autosave()
+        self._set_status(
+            f"已加入挑選片段 {format_clock(rng.start)}-{format_clock(rng.end)} "
+            "按加入時間軸套用")
+
+    def _on_selection_range_selected(self, range_id):
+        if range_id:
+            self._select_range_in_list(range_id)
+
+    def _on_selection_range_deleted(self, range_id):
+        if range_id and self.selections.remove(range_id):
+            self._refresh_quick_list()
+            self._refresh_selection_widget()
+            self._autosave()
+            self._set_status("已刪除挑選片段")
+
+    def _on_selection_seek(self, seconds):
+        media = self._media_by_id(self.current_media_id)
+        if media is None:
+            return
+        if self.player is not None:
+            if self.player.source().toLocalFile() != media.path:
+                self._load_preview(media)
+            self.player.setPosition(int(seconds * 1000))
+        self._update_timecode_labels(seconds)
+
+    def keyPressEvent(self, event):  # noqa: N802
+        # 快速初剪模式 I O 以播放頭設入出點 輸入框聚焦時不攔截
+        if self.edit_mode == "quick" and hasattr(self, "selection_widget") \
+                and event.key() in (Qt.Key.Key_I, Qt.Key.Key_O):
+            focus = QApplication.focusWidget()
+            if not isinstance(focus, (QLineEdit, QSpinBox, QDoubleSpinBox,
+                                      QPlainTextEdit)):
+                position = self.player.position() / 1000.0 \
+                    if self.player is not None else \
+                    self.selection_widget.playhead()
+                self.selection_widget.set_playhead(position)
+                if event.key() == Qt.Key.Key_I:
+                    self.selection_widget.set_in_at_playhead()
+                else:
+                    self.selection_widget.set_out_at_playhead()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     # ================= 字幕 =================
     def run_transcribe(self, replace=False):
@@ -1981,6 +2642,9 @@ class MainWindow(QMainWindow):
         self._refresh_media_tree()
         self._refresh_segments()
         self._refresh_cues()
+        self._refresh_ai_summary()
+        self._refresh_quick_list()
+        self._refresh_selection_widget()
         self._refresh_error_log()
         self.project_label.setText(f"專案 {self.project_name}\n{self.db_path}")
         self.timeline_info.setText(

@@ -70,6 +70,7 @@ class Segment:
     decision: str = "REVIEW"  # KEEP|REMOVE|REVIEW
     reason: str = ""
     manual: bool = False
+    confidence: float = 0.0  # 0..1 AI confidence; 0 = unknown/manual
 
     @property
     def duration(self) -> float:
@@ -131,6 +132,12 @@ class ProjectSettings:
     scene_threshold: float = 27.0
     whisper_model: str = "small"
     export_dir: str = ""
+    edit_mode: str = "ai"  # ai|quick
+    quick_min_len: float = 3.0
+    quick_max_len: float = 3.5
+    quick_strategy: str = "scene"  # scene|even
+    quick_max_per_video: int = 0  # 0 = unlimited
+    quick_spacing: float = 15.0
 
     def to_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self)}

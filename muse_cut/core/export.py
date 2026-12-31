@@ -51,7 +51,7 @@ US = 1_000_000  # microseconds per second; CapCut/JianYing time unit
 # See docs/CAPCUT_FORMAT.md for how to copy them from a native draft.
 CAPCUT_APP_VERSION = "6.0.1"
 DRAFT_VERSION = 360000
-DRAFT_NEW_VERSION = "110.0.0"
+DRAFT_NEW_VERSION = "75.0.0"  # matches real Jianying sample template.tmp
 
 
 # --------------------------------------------------------------------------
@@ -178,11 +178,9 @@ def _canvas(media_map: dict, clips: list) -> tuple[int, int, float]:
     return 1920, 1080, 30.0
 
 
-def _draft_fps(fps: float) -> float | int:
-    fps = fps or 30.0
-    if abs(fps - round(fps)) < 0.01:
-        return int(round(fps))
-    return round(fps, 3)
+def _draft_fps(fps: float) -> float:
+    # Real sample template.tmp stores fps as a float (30.0).
+    return round(float(fps or 30.0), 3)
 
 
 # --------------------------------------------------------------------------
@@ -269,19 +267,7 @@ def retime_cues(cues, clips) -> list[dict]:
 # --------------------------------------------------------------------------
 
 _MATERIAL_CATEGORIES = [
-    "ai_translates", "audio_balances", "audio_effects", "audio_fades",
-    "audio_track_indexes", "audios", "beats", "canvases", "chromas",
-    "color_curves", "common_mask", "common_masks", "digital_humans",
-    "drafts", "effects", "flowers", "green_screens", "handwrites",
-    "hsl", "hsl_curves", "images", "log_color_wheels", "loudnesses",
-    "manual_deformations", "masks", "material_animations",
-    "material_colors", "multi_language_refs", "placeholder_infos",
-    "plugin_effects", "primary_color_wheels", "realtime_denoises",
-    "shapes", "smart_crops", "smart_relights", "sound_channel_mappings",
-    "speeds", "stickers", "tail_leaders", "text_templates", "texts",
-    "time_marks", "transitions", "video_effects", "video_radius",
-    "video_shadows", "video_strokes", "video_trackings", "videos",
-    "vocal_beautifys", "vocal_separations",
+    "ai_translates", "audio_balances", "audio_effects", "audio_fades", "audio_track_indexes", "audios", "beats", "canvases", "chromas", "color_curves", "digital_humans", "drafts", "effects", "flowers", "green_screens", "handwrites", "hsl", "images", "log_color_wheels", "loudnesses", "manual_deformations", "masks", "material_animations", "material_colors", "multi_language_refs", "placeholders", "plugin_effects", "primary_color_wheels", "realtime_denoises", "shapes", "smart_crops", "smart_relights", "sound_channel_mappings", "speeds", "stickers", "tail_leaders", "text_templates", "texts", "time_marks", "transitions", "video_effects", "video_trackings", "videos", "vocal_beautifys", "vocal_separations",
 ]
 
 
@@ -610,7 +596,7 @@ def build_capcut_draft(media, clips, cues_timeline, project_name: str = "Muse Cu
         "duration": _us(total_duration),
         "fps": _draft_fps(fps),
         "canvas_config": {"background": None, "height": height,
-                          "ratio": _ratio(width, height), "width": width},
+                          "ratio": "original", "width": width},
         "color_space": -1,
         "config": {
             "adjust_max_index": 1, "attachment_info": [],
@@ -631,36 +617,23 @@ def build_capcut_draft(media, clips, cues_timeline, project_name: str = "Muse Cu
         "update_time": now,
         "extra_info": None,
         "free_render_index_mode_on": False,
-        "function_assistant_info": {
-            "audio_noise_separation_info": {"id": "", "type": 0},
-            "auto_adjust": False, "auto_adjust_fixed": False,
-            "auto_adjust_fixed_value": 50.0, "auto_adjust_segid_list": [],
-            "color_correction": False, "color_correction_fixed": False,
-            "color_correction_fixed_value": 50.0,
-            "deflicker_segid_list": [], "enhance_quality": False,
-            "enhance_quality_fixed": False, "fixed_rec_applied": False,
-            "smart_ads_info": {"draft_url": "", "page_from": "none",
-                               "routine": ""},
-            "video_noise_separation_info": {"id": "", "type": 0},
-        },
         "group_container": None,
-        "is_drop_frame_timecode": False,
         "keyframe_graph_list": [],
+        "keyframes": {"adjusts": [], "audios": [], "effects": [],
+                      "filters": [], "handwrites": [], "stickers": [],
+                      "texts": [], "videos": []},
         "last_modified_platform": _platform(),
-        "lyrics_effects": [],
-        "maintrack_adsorb": True,
         "materials": materials,
         "mutable_config": None,
         "new_version": DRAFT_NEW_VERSION,
         "platform": _platform(),
         "relationships": [],
-        "render_index_track_mode_on": True,
-        "smart_ads_info": {"draft_url": "", "page_from": "none", "routine": ""},
-        "source": "draft",
+        "render_index_track_mode_on": False,
+        "retouch_cover": None,
+        "source": "default",
         "static_cover_image_path": "",
         "time_marks": None,
         "tracks": tracks,
-        "uneven_animation_template_info": {"composition": None, "content": ""},
         "version": DRAFT_VERSION,
     }
 
@@ -936,6 +909,68 @@ CapCut_Project 資料夾內的 draft_content.json 與 draft_meta_info.json
 """
 
 
+def _write_capcut_aux_files(paths: dict, draft: dict, media, clips) -> None:
+    """Write sidecar files observed in a real Jianying draft folder.
+
+    Structure derived from a user-supplied sample project (2026-12-31).
+    In that sample draft_content.json/draft_meta_info.json were
+    encrypted (Jianying 6.0+), but these sidecars were plain.  We emit
+    minimal valid versions; unknown/binary files (draft.extra,
+    draft_cover.jpg, .locked, .backup/) are intentionally not faked.
+    """
+    now = int(time.time())
+    paths["draft_settings"].write_text(
+        "[General]\r\n"
+        "cloud_last_modify_platform=windows\r\n"
+        f"draft_create_time={now}\r\n"
+        f"draft_last_edit_time={now}\r\n"
+        "real_edit_seconds=0\r\n"
+        "real_edit_keys=1\r\n",
+        encoding="utf-8")
+    def _wj(path, data):
+        Path(path).write_text(json.dumps(data, ensure_ascii=False),
+                              encoding="utf-8")
+    _wj(paths["attachment_pc_common"], {
+        "ai_packaging_infos": [],
+        "ai_packaging_report_info": {"caption_id_list": [], "task_id": "",
+                                     "text_style": "", "tos_id": "",
+                                     "video_category": ""},
+        "commercial_music_category_ids": [],
+        "pc_feature_flag": 0,
+        "recognize_tasks": [],
+        "template_item_infos": [],
+        "unlock_template_ids": [],
+    })
+    canvas_h = int(draft.get("canvas_config", {}).get("height") or 720)
+    _wj(paths["draft_agency_config"], {
+        "marterials": None, "use_converter": True,
+        "video_resolution": canvas_h,
+    })
+    media_map = _media_map(media)
+    child_ids = []
+    for clip in _sorted_clips(clips):
+        m = media_map.get(str(_get(clip, "media_id", "")))
+        if m is not None:
+            lid = _local_material_id(m)
+            if lid not in child_ids:
+                child_ids.append(lid)
+    _wj(paths["draft_virtual_store"], {
+        "draft_materials": [],
+        "draft_virtual_store": [
+            {"type": 0, "value": [{"creation_time": 0, "display_name": "",
+                                   "filter_type": 0, "id": "",
+                                   "import_time": 0, "import_time_us": 0,
+                                   "sort_sub_type": 0, "sort_type": 0}]},
+            {"type": 1, "value": [{"child_id": cid, "parent_id": ""}
+                                  for cid in child_ids]},
+            {"type": 2, "value": []},
+        ],
+    })
+    _wj(paths["key_value"], {})
+    Path(paths["draft_biz_config"]).write_bytes(b"")
+
+
+
 def export_project(out_dir, project_name, media, clips, cues, segments, settings) -> dict:
     """Export everything under ``out_dir/<Project_Name>/``.
 
@@ -966,6 +1001,12 @@ def export_project(out_dir, project_name, media, clips, cues, segments, settings
         "draft_content": capcut_dir / "draft_content.json",
         "draft_meta_info": capcut_dir / "draft_meta_info.json",
         "readme_unverified": capcut_dir / "README_UNVERIFIED.txt",
+        "draft_settings": capcut_dir / "draft_settings",
+        "attachment_pc_common": capcut_dir / "attachment_pc_common.json",
+        "draft_agency_config": capcut_dir / "draft_agency_config.json",
+        "draft_virtual_store": capcut_dir / "draft_virtual_store.json",
+        "key_value": capcut_dir / "key_value.json",
+        "draft_biz_config": capcut_dir / "draft_biz_config.json",
         "subtitles_dir": subs_dir,
         "subtitles_timeline_srt": subs_dir / "subtitles_timeline.srt",
         "subtitles_original_srt": subs_dir / "subtitles_original.srt",
@@ -982,6 +1023,7 @@ def export_project(out_dir, project_name, media, clips, cues, segments, settings
 
     write_json(paths["draft_content"], draft)
     write_json(paths["draft_meta_info"], meta)
+    _write_capcut_aux_files(paths, draft, media, ordered)
     paths["readme_unverified"].write_text(_README, encoding="utf-8")
 
     # Subtitles: timeline timing (retimed) and original source timing.

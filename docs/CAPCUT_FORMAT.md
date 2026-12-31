@@ -192,3 +192,102 @@ python tools\make_capcut_test_project.py C:\Videos\a.mp4 C:\Videos\b.mp4 --out D
 - text 素材欄位眾多 字型欄位留空可能導致字幕不顯示或用預設字型
 - check_flag 等預設值來自公開範例 對 6.0.1 未驗證
 - 素材路徑為絕對路徑 換電腦或搬移檔案即遺失素材
+
+## 真實範例專案實測 2026-12-31
+
+使用者提供剪映桌面版真實範例專案資料夾 以下為結構分析
+路徑與個人資訊已去除 範例本身未提交進 repo
+
+### 重要發現 主檔已加密
+
+- `draft_content.json` 與 `draft_meta_info.json` 內容不是明文 JSON
+  而是加密後的 base64 樣字串 無法直接解析
+  與公開資料一致 剪映 6.0 起草稿主檔加密
+  因此範例的 tracks segments materials 內部欄位無法直接讀取
+- 但資料夾內 `template.tmp` 是明文 JSON
+  為該版本空白草稿骨架 含完整頂層與 materials 分類結構
+  本專案以它作為 schema 對照基準
+- 公開資料指出 明文產生的草稿仍可被剪映 6 以上與 CapCut 開啟
+  加密只發生在 App 自己存檔時 讀取外部明文草稿不受影響
+  此點仍需使用者實機驗證
+
+### template.tmp 骨架要點
+
+- 頂層鍵共 27 個 canvas_config color_space config cover
+  create_time duration extra_info fps free_render_index_mode_on
+  group_container id keyframe_graph_list keyframes
+  last_modified_platform materials mutable_config name new_version
+  platform relationships render_index_track_mode_on retouch_cover
+  source static_cover_image_path time_marks tracks update_time version
+- `version` 360000 `new_version` 75.0.0
+- `fps` 為浮點數 30.0 `canvas_config.ratio` 為 original
+- `source` 為 default `render_index_track_mode_on` 為 false
+- `keyframes` 含 adjusts audios effects filters handwrites
+  stickers texts videos 八個空陣列
+- `materials` 分類共 46 個 含 placeholders
+  不含 common_masks hsl_curves placeholder_infos
+  video_radius video_shadows video_strokes 等舊分類
+- `config` 欄位與本專案原產生值完全一致
+
+### 資料夾內其他檔案
+
+明文 sidecar 檔案
+
+- `draft_settings` INI 格式 General 區段
+  cloud_last_modify_platform draft_create_time
+  draft_last_edit_time real_edit_seconds real_edit_keys
+- `attachment_pc_common.json` AI 包裝與辨識任務空結構
+- `draft_agency_config.json` marterials use_converter
+  video_resolution 注意 marterials 為原拼法
+- `draft_virtual_store.json` draft_materials 與
+  draft_virtual_store 三組 type 0 1 2
+  type 1 以 child_id 列素材 id
+- `key_value.json` 以素材 id 為鍵的旗標物件
+- `draft_biz_config.json` 空檔案
+- `draft_agency_info.json` 含素材轉換資訊與來源路徑
+- `draft_cover.jpg` 封面圖 `draft.extra` 二進位
+  `.locked` 鎖檔 `.backup` 備份資料夾
+
+### 依範例修正的產生器差異
+
+1. `new_version` 由 110.0.0 改為範例的 75.0.0
+2. 頂層移除範例沒有的鍵 function_assistant_info
+   is_drop_frame_timecode lyrics_effects maintrack_adsorb
+   smart_ads_info uneven_animation_template_info
+3. 頂層補上範例有的 `keyframes` 與 `retouch_cover`
+4. `source` 改 default `render_index_track_mode_on` 改 false
+5. `canvas_config.ratio` 改 original `fps` 改浮點數
+6. `materials` 分類改為範例 46 個完全一致
+7. 新增 sidecar 檔案 draft_settings attachment_pc_common.json
+   draft_agency_config.json draft_virtual_store.json
+   key_value.json draft_biz_config.json
+   draft_virtual_store 的 child_id 對應 local_material_id
+8. 未偽造 draft.extra draft_cover.jpg .locked 與備份檔
+   這些是 App 執行期產物
+
+### 仍未驗證
+
+- 範例主檔加密 tracks segments materials 內部欄位
+  無法與真實值逐欄比對 仍依公開逆向資料
+- draft_meta_info 加密 其欄位同樣無法比對
+- 明文草稿能否被使用者版本剪映或 CapCut 6.0.1 開啟
+- root_meta_info 登記需求與專案列表顯示
+- platform 欄位 app_source app_version 的正確值
+  範例 template.tmp 中 platform 為空值 無法對照
+
+### 使用者驗證步驟 更新版
+
+1. 關閉剪映或 CapCut 備份草稿根目錄
+   剪映通常在使用者文件或 AppData 的 JianyingPro Drafts
+   CapCut 在 %LOCALAPPDATA%\CapCut\User Data\Projects\com.lveditor.draft
+   實際位置以 App 設定內的草稿位置為準
+2. 將匯出的 CapCut_Project 資料夾整個複製進草稿根目錄
+   改名為專案名稱 資料夾內應含 draft_content.json
+   draft_meta_info.json draft_settings 等檔案
+3. 開啟 App 檢查專案是否出現在列表並能開啟
+4. 檢查片段順序 入出點 總長度 字幕文字位置與時間
+   播放畫面與聲音有無素材遺失提示
+5. 在 App 內存檔後關閉 重新開啟確認內容仍在
+   注意存檔後主檔會被加密 這是正常現象
+6. 若未出現或開啟失敗 記錄錯誤截圖與 App 完整版本號回報
+   並改用 SRT XML EDL CSV 備援匯入

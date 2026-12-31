@@ -103,8 +103,8 @@ def test_build_capcut_draft_structure():
     draft = build_capcut_draft(media, clips, cues_tl, "Test Project")
     assert draft["name"] == "Test Project"
     assert draft["canvas_config"] == {"background": None, "height": 1080,
-                                      "ratio": "16:9", "width": 1920}
-    assert draft["fps"] == 30
+                                      "ratio": "original", "width": 1920}
+    assert draft["fps"] == 30.0
     assert draft["duration"] == 8_500_000  # 5.5 + 3.0 seconds in us
     assert draft["platform"]["app_source"] == "cc"
     assert draft["platform"]["app_version"] == "6.0.1"
@@ -228,3 +228,87 @@ def test_make_minimal_test_project(tmp_path):
     project = json.loads(Path(paths["project_json"]).read_text(encoding="utf-8"))
     dates = [m["capture_date"] for m in project["media"]]
     assert dates[0] != dates[1]
+
+
+# Schema checklist derived from a real Jianying sample project
+# (template.tmp plaintext skeleton; main files were encrypted).
+SAMPLE_TOP_KEYS = {
+    "canvas_config", "color_space", "config", "cover", "create_time",
+    "duration", "extra_info", "fps", "free_render_index_mode_on",
+    "group_container", "id", "keyframe_graph_list", "keyframes",
+    "last_modified_platform", "materials", "mutable_config", "name",
+    "new_version", "platform", "relationships",
+    "render_index_track_mode_on", "retouch_cover", "source",
+    "static_cover_image_path", "time_marks", "tracks", "update_time",
+    "version",
+}
+SAMPLE_MATERIAL_CATS = {
+    "ai_translates", "audio_balances", "audio_effects", "audio_fades",
+    "audio_track_indexes", "audios", "beats", "canvases", "chromas",
+    "color_curves", "digital_humans", "drafts", "effects", "flowers",
+    "green_screens", "handwrites", "hsl", "images", "log_color_wheels",
+    "loudnesses", "manual_deformations", "masks", "material_animations",
+    "material_colors", "multi_language_refs", "placeholders",
+    "plugin_effects", "primary_color_wheels", "realtime_denoises",
+    "shapes", "smart_crops", "smart_relights", "sound_channel_mappings",
+    "speeds", "stickers", "tail_leaders", "text_templates", "texts",
+    "time_marks", "transitions", "video_effects", "video_trackings",
+    "videos", "vocal_beautifys", "vocal_separations",
+}
+
+
+def test_draft_matches_real_sample_schema():
+    media, clips, cues, _, _ = fake_project()
+    draft = build_capcut_draft(media, clips, retime_cues_local(cues, clips), "X")
+    assert set(draft.keys()) == SAMPLE_TOP_KEYS
+    assert set(draft["materials"].keys()) == SAMPLE_MATERIAL_CATS
+    assert draft["version"] == 360000
+    assert draft["new_version"] == "75.0.0"
+    assert draft["source"] == "default"
+    assert draft["render_index_track_mode_on"] is False
+    assert draft["canvas_config"]["ratio"] == "original"
+    assert set(draft["keyframes"].keys()) == {
+        "adjusts", "audios", "effects", "filters", "handwrites",
+        "stickers", "texts", "videos"}
+    assert set(draft["config"].keys()) == {
+        "adjust_max_index", "attachment_info", "combination_max_index",
+        "export_range", "extract_audio_last_index",
+        "lyrics_recognition_id", "lyrics_sync", "lyrics_taskinfo",
+        "maintrack_adsorb", "material_save_mode",
+        "multi_language_current", "multi_language_list",
+        "multi_language_main", "multi_language_mode",
+        "original_sound_last_index", "record_audio_last_index",
+        "sticker_max_index", "subtitle_keywords_config",
+        "subtitle_recognition_id", "subtitle_sync", "subtitle_taskinfo",
+        "system_font_list", "video_mute", "zoom_info_params"}
+    # every segment material reference resolves; timeranges consistent
+    all_ids = {m["id"] for items in draft["materials"].values() for m in items}
+    for track in draft["tracks"]:
+        last_end = 0
+        for seg in track["segments"]:
+            assert seg["material_id"] in all_ids
+            assert set(seg["extra_material_refs"]) <= all_ids
+            assert seg["target_timerange"]["start"] >= last_end - 1
+            assert seg["target_timerange"]["duration"] > 0
+            last_end = (seg["target_timerange"]["start"]
+                        + seg["target_timerange"]["duration"])
+
+
+def test_export_writes_real_sample_aux_files(tmp_path):
+    media, clips, cues, segments, settings = fake_project()
+    paths = export_project(tmp_path, "Aux", media, clips, cues, segments, settings)
+    cap = Path(paths["capcut_dir"])
+    settings_text = (cap / "draft_settings").read_text(encoding="utf-8")
+    assert "[General]" in settings_text
+    assert "cloud_last_modify_platform=windows" in settings_text
+    attach = json.loads((cap / "attachment_pc_common.json").read_text(encoding="utf-8"))
+    assert attach["pc_feature_flag"] == 0
+    agency = json.loads((cap / "draft_agency_config.json").read_text(encoding="utf-8"))
+    assert agency["use_converter"] is True and agency["video_resolution"] == 1080
+    store = json.loads((cap / "draft_virtual_store.json").read_text(encoding="utf-8"))
+    type1 = next(g for g in store["draft_virtual_store"] if g["type"] == 1)
+    draft = json.loads((cap / "draft_content.json").read_text(encoding="utf-8"))
+    assert [e["child_id"] for e in type1["value"]] == [
+        v["local_material_id"] for v in draft["materials"]["videos"]]
+    assert json.loads((cap / "key_value.json").read_text(encoding="utf-8")) == {}
+    assert (cap / "draft_biz_config.json").read_bytes() == b""
